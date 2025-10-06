@@ -1,0 +1,185 @@
+
+services:
+  - type: web
+    name: spotify-seo-one
+    env: node
+    rootDir: .
+    buildCommand: |
+      set -e
+      mkdir -p app
+      cd app
+      cat > package.json <<'EOF'
+      {
+        "name": "spotify-seo-one",
+        "version": "1.0.2",
+        "type": "module",
+        "main": "server.js",
+        "scripts": { "start": "node server.js" },
+        "dependencies": {
+          "axios": "^1.7.9",
+          "express": "^4.19.2",
+          "cors": "^2.8.5"
+        }
+      }
+      EOF
+
+      cat > server.js <<'EOF'
+      import express from "express";
+      import cors from "cors";
+      import axios from "axios";
+
+      const app = express();
+      app.use(express.json());
+      app.use(cors({ origin: (process.env.CORS_ORIGIN || "*").split(",") }));
+
+      // In-memory token cache
+      let token = null, tokenExp = 0;
+      async function getToken() {
+        const now = Date.now();
+        if (token && now < tokenExp) return token;
+        const id = process.env.SPOTIFY_CLIENT_ID;
+        const sec = process.env.SPOTIFY_CLIENT_SECRET;
+        if (!id || !sec) throw new Error("Missing SPOTIFY_CLIENT_ID/SECRET");
+        const auth = Buffer.from(id + ":" + sec).toString("base64");
+        const r = await axios.post(
+          "https://accounts.spotify.com/api/token",
+          new URLSearchParams({ grant_type: "client_credentials" }),
+          { headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/x-www-form-urlencoded" } }
+        );
+        token = r.data.access_token;
+        tokenExp = Date.now() + (Math.max(60, (r.data.expires_in||3600)-60))*1000;
+        return token;
+      }
+
+      function rankWeight(rank){ return 1/Math.log2(2+rank); }
+
+      function normalizeItems(list){
+        const arr = Array.isArray(list) ? list.filter(Boolean) : [];
+        return arr.map((pl, idx) => {
+          const name = (pl && typeof pl.name === "string") ? pl.name : "";
+          const id = (pl && typeof pl.id === "string") ? pl.id : "";
+          const desc = (pl && typeof pl.description === "string") ? pl.description : "";
+          return { id, name, description: desc, rank: idx + 1 };
+        });
+      }
+
+      // Simple SERP endpoint
+      app.get("/api/keywords/serp", async (req, res) => {
+        try{
+          const q = (req.query.q||"").toString().trim();
+          const country = (req.query.country||"US").toString().trim().toUpperCase() || "US";
+          if(!q) return res.status(400).json({error:"Missing q"});
+          const tk = await getToken();
+          const r = await axios.get("https://api.spotify.com/v1/search", {
+            headers:{ Authorization:`Bearer ${tk}` },
+            params:{ q, type:"playlist", market:country, limit:50 }
+          });
+          const items = normalizeItems(r.data?.playlists?.items);
+          res.json(items);
+        }catch(e){
+          res.status(e?.response?.status||500).json(e?.response?.data||{error:e.message});
+        }
+      });
+
+      // Aggregated query with combos (no DB)
+      app.post("/api/keywords/query", async (req, res) => {
+        try{
+          const q = (req.body?.q||"").toString().trim();
+          const countries = Array.isArray(req.body?.countries) ? req.body.countries : [];
+          const expand = !!req.body?.expand;
+          if(!q || countries.length===0) return res.status(400).json({error:"q and countries[] required"});
+
+          const tk = await getToken();
+          const results = [];
+          for(const cc0 of countries){
+            const cc = (cc0||"").toString().trim().toUpperCase();
+            if(!cc) continue;
+            const r = await axios.get("https://api.spotify.com/v1/search", {
+              headers:{ Authorization:`Bearer ${tk}` },
+              params:{ q, type:"playlist", market:cc, limit:50 }
+            });
+            const items = normalizeItems(r.data?.playlists?.items);
+            const safe = q.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&");
+            const re = new RegExp("(^|\\b)"+safe+"(\\b|$)","i");
+            const rows = items.map((pl)=>({ rank: pl.rank, exact_match: re.test(pl.name) }));
+            const rankscore = rows.reduce((a,r)=>a+rankWeight(r.rank),0);
+            const coverage = rows.reduce((a,r)=>a+(r.exact_match?1:0),0)/50;
+            const avgRank = rows.reduce((a,r)=>a+r.rank,0)/(rows.length||1);
+            const score = Math.min(100, Math.round((rankscore/5)*100));
+            const top = items.slice(0,10).map((pl)=>({ id: pl.id, name: pl.name, rank: pl.rank, exact_match: re.test(pl.name) }));
+            results.push({ country: cc, score, rank_avg: avgRank, coverage, trend_30d: null, top_playlists: top, query_used: q });
+          }
+          const year = new Date().getFullYear();
+          const combosArr = [`${q} mix`, `${q} hits`, `new ${q}`, `${q} playlist`, `${year} ${q}`, `best ${q}`, `${q} focus`, `${q} chill`];
+          const combinations = expand ? Array.from(new Set(combosArr)).map(phrase=>({phrase})) : [];
+          res.json({ keyword:q, results, combinations });
+        }catch(e){
+          res.status(e?.response?.status||500).json(e?.response?.data||{error:e.message});
+        }
+      });
+
+      // Static UI
+      app.get("/", (_req, res) => res.type("html").send(`
+        <!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+        <title>Spotify SEO Keyword Tracker</title>
+        <style>
+        body{font-family:system-ui, sans-serif; background:#fafafa; margin:0; padding:24px;}
+        .row{display:grid; grid-template-columns:1fr 1fr auto; gap:8px; margin-bottom:12px}
+        input,button{padding:10px; border:1px solid #ddd; border-radius:8px}
+        button{background:#000; color:#fff; cursor:pointer}
+        table{width:100%; border-collapse:collapse; font-size:14px}
+        th,td{padding:8px; border-top:1px solid #eee; text-align:left}
+        th{background:#f3f3f3}
+        .pill{display:inline-block; padding:4px 8px; background:#eee; border-radius:8px; margin:4px 8px 0 0}
+        </style></head><body>
+        <h1>Spotify SEO Keyword Tracker (Demo)</h1>
+        <div class="row">
+          <input id="q" placeholder="keyword" value="workout" />
+          <input id="countries" placeholder="US,TR,DE" value="US,TR,DE" />
+          <button id="btn">Search</button>
+        </div>
+        <div id="out"></div>
+        <script>
+        document.getElementById("btn").onclick = async () => {
+          const q = document.getElementById("q").value.trim();
+          const countries = document.getElementById("countries").value.split(",").map(s=>s.trim()).filter(Boolean);
+          const res = await fetch("/api/keywords/query", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ q, countries, expand:true }) });
+          const data = await res.json();
+          const out = document.getElementById("out");
+          if(!data || !data.results){ out.innerHTML = "<pre>"+JSON.stringify(data,null,2)+"</pre>"; return; }
+          out.innerHTML = `
+            <h2>Results</h2>
+            <table><thead><tr><th>Country</th><th>Score</th><th>Avg Rank</th><th>Coverage</th><th>Query Used</th></tr></thead>
+            <tbody>
+              ${data.results.map(r=>`
+                <tr>
+                  <td>${r.country}</td>
+                  <td>${r.score}</td>
+                  <td>${(r.rank_avg||0).toFixed ? r.rank_avg.toFixed(1) : r.rank_avg}</td>
+                  <td>${Math.round((r.coverage||0)*100)}%</td>
+                  <td>${r.query_used||''}</td>
+                </tr>
+              `).join('')}
+            </tbody></table>
+            <h2>Combos</h2>
+            <div>${(data.combinations||[]).map(c=>`<span class="pill">${c.phrase}</span>`).join('')}</div>
+          `;
+        };
+        </script></body></html>
+      `));
+
+      const port = Number(process.env.PORT || 3000);
+      app.listen(port, ()=> console.log("ONE listening on http://localhost:"+port));
+      EOF
+
+      npm install
+    startCommand: node app/server.js
+    envVars:
+      - key: NODE_VERSION
+        value: 20
+      - key: SPOTIFY_CLIENT_ID
+        value: 589c80c9a5c143e58192014561626743
+      - key: SPOTIFY_CLIENT_SECRET
+        value: 4d08cfb2cdfa43ab98a723a5d02bc403
+      - key: CORS_ORIGIN
+        value: https://*.onrender.com,https://*.onrender.com:*
